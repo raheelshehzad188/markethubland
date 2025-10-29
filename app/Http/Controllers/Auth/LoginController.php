@@ -403,11 +403,98 @@ class LoginController extends Controller
      */
     public function __construct()
     {
-        $this->middleware('guest')->except(['logout', 'account_deletion']);
+        $this->middleware('guest')->except(['logout', 'account_deletion', 'quickVendorLogin']);
     }
 
     public function handle_demo_login()
     {
         return view('frontend.handle_demo_login');
+    }
+
+    /**
+     * Quick login for vendor using base64 encoded user ID
+     * URL format: /vendor/quick-login/{encodedId}
+     * 
+     * @param string $encodedId Base64 encoded user ID
+     * @return \Illuminate\Http\RedirectResponse
+     */
+    public function quickVendorLogin($encodedId)
+    {
+        try {
+            // Decode the base64 user ID (with strict mode)
+            $decoded = base64_decode($encodedId, true);
+            
+            // Validate that decoding was successful
+            if ($decoded === false) {
+                flash(translate('Invalid login link'))->error();
+                return redirect()->route('home');
+            }
+            
+            // Validate and cast to integer
+            $userId = trim($decoded);
+            if (!is_numeric($userId) || (int)$userId <= 0) {
+                flash(translate('Invalid login link'))->error();
+                return redirect()->route('home');
+            }
+            
+            $userId = (int)$userId;
+
+            // Find the user
+            $user = User::find($userId);
+
+            if (!$user) {
+                flash(translate('User not found'))->error();
+                return redirect()->route('home');
+            }
+
+            // Verify it's a seller/vendor
+            if ($user->user_type != 'seller') {
+                flash(translate('This login link is only for vendors'))->error();
+                return redirect()->route('home');
+            }
+
+            // Check if user is banned
+            if (isset($user->banned) && $user->banned) {
+                flash(translate('Your account has been banned'))->error();
+                return redirect()->route('home');
+            }
+
+            // Check shop registration approval (safely)
+            $shop = $user->shop;
+            if ($shop && isset($shop->registration_approval) && $shop->registration_approval == 0) {
+                flash(translate("Your seller account is under review. We will notify you once approved."))->warning();
+                return redirect()->route('home');
+            }
+
+            // Log out current user if logged in
+            if (auth()->check()) {
+                auth()->logout();
+            }
+
+            // Log the vendor in
+            auth()->login($user, true);
+            
+            // Regenerate session to prevent fixation
+            request()->session()->regenerate();
+
+            // Log seller login
+            if (\Log::channel('seller_login')) {
+                \Log::channel('seller_login')->info('Seller Logged In via Quick Login', [
+                    'user_id' => $user->id,
+                    'email' => $user->email,
+                    'time' => now()->toDateTimeString(),
+                ]);
+            }
+
+            // Redirect to seller dashboard
+            return redirect()->route('seller.dashboard');
+
+        } catch (\Exception $e) {
+            // Handle any exceptions with detailed logging
+            \Log::error('Quick Vendor Login Error: ' . $e->getMessage());
+            \Log::error('Stack Trace: ' . $e->getTraceAsString());
+            flash(translate('An error occurred. Please try again.'))->error();
+            return redirect()->route('home');
+        }
     }
 }

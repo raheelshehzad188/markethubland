@@ -1053,4 +1053,175 @@ class HomeController extends Controller
 
     }
 
+    /**
+     * MHL API endpoint - Gets vendor data from external API and checks/creates vendor
+     * 
+     * @param int $id
+     * @return \Illuminate\Http\JsonResponse
+     */
+    public function mhl_api($id)
+    {
+        // Handle OPTIONS preflight request
+        if (request()->method() === 'OPTIONS') {
+            return response()->json([], 200)->withHeaders([
+                'Access-Control-Allow-Origin' => '*',
+                'Access-Control-Allow-Methods' => 'GET, POST, OPTIONS',
+                'Access-Control-Allow-Headers' => 'Content-Type, Authorization, X-Requested-With',
+                'Access-Control-Max-Age' => '86400',
+            ]);
+        }
+
+        // Helper function to add CORS headers to response
+        $addCorsHeaders = function($response) {
+            return $response->withHeaders([
+                'Access-Control-Allow-Origin' => '*',
+                'Access-Control-Allow-Methods' => 'GET, POST, OPTIONS',
+                'Access-Control-Allow-Headers' => 'Content-Type, Authorization, X-Requested-With',
+            ]);
+        };
+
+        try {
+            // Call external API
+            $externalApiUrl = "http://localhost/chl/home/mhl_api/{$id}";
+            
+            $ch = curl_init();
+            curl_setopt($ch, CURLOPT_URL, $externalApiUrl);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+            
+            $response = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlError = curl_error($ch);
+            curl_close($ch);
+            
+            if ($curlError) {
+                return $addCorsHeaders(response()->json([
+                    'success' => false,
+                    'message' => 'Failed to call external API: ' . $curlError,
+                    'user_id' => null
+                ], 500));
+            }
+            
+            // if ($httpCode !== 200) {
+            //     return $addCorsHeaders(response()->json([
+            //         'success' => false,
+            //         'message' => 'External API returned error code: ' . $httpCode,
+            //         'user_id' => null
+            //     ], $httpCode));
+            // }
+            
+            // Parse response
+            $responseData = json_decode($response, true);
+            
+            if (json_last_error() !== JSON_ERROR_NONE) {
+                return $addCorsHeaders(response()->json([
+                    'success' => false,
+                    'message' => 'Invalid JSON response from external API',
+                    'user_id' => null
+                ], 500));
+            }
+            
+            // Handle different response structures (vendor data might be nested)
+            $vendorData = $responseData;
+            if (isset($responseData['vendor'])) {
+                $vendorData = $responseData['vendor'];
+            } elseif (isset($responseData['data'])) {
+                $vendorData = $responseData['data'];
+            } elseif (isset($responseData['result'])) {
+                $vendorData = $responseData['result'];
+            }
+            
+            // Check if vendor data exists and has email
+            if (!isset($vendorData['email']) || empty($vendorData['email'])) {
+                return $addCorsHeaders(response()->json([
+                    'success' => false,
+                    'message' => 'Vendor email not found in API response',
+                    'user_id' => null
+                ], 400));
+            }
+            
+            $vendorEmail = $vendorData['email'];
+            
+            // Check if vendor exists by email
+            $existingUser = User::where('email', $vendorEmail)
+                                ->where('user_type', 'seller')
+                                ->first();
+            
+            if ($existingUser) {
+                // Update chl_id if not set
+                if (empty($existingUser->chl_id)) {
+                    $existingUser->chl_id = $id;
+                    $existingUser->save();
+                }
+                // Vendor exists, return user_id
+                return $addCorsHeaders(response()->json([
+                    'success' => true,
+                    'message' => 'Vendor found',
+                    'user_id' => $existingUser->id,
+                    'link' => route('vendor.quick.login', ['encodedId' => base64_encode($existingUser->id)]),
+                ]));
+            }
+            
+            // Vendor doesn't exist, create new vendor
+            DB::beginTransaction();
+            try {
+                // Create user (seller)
+                $user = new User();
+                $user->name = isset($vendorData['name']) ? $vendorData['name'] : 'Vendor ' . $vendorEmail;
+                $user->email = $vendorEmail;
+                $user->phone = isset($vendorData['phone']) ? $vendorData['phone'] : null;
+                $user->user_type = "seller";
+                $user->chl_id = $id; // Store CHL API ID
+                // Generate random password
+                $password = substr(hash('sha512', rand()), 0, 12);
+                $user->password = Hash::make($password);
+                $user->email_verified_at = date('Y-m-d H:i:s');
+                $user->save();
+                
+                // Create shop
+                $shop = new Shop();
+                $shop->user_id = $user->id;
+                $shop->name = isset($vendorData['shop_name']) ? $vendorData['shop_name'] : (isset($vendorData['name']) ? $vendorData['name'] . ' Shop' : 'Vendor Shop');
+                $shop->address = isset($vendorData['address']) ? $vendorData['address'] : null;
+                $shop->registration_approval = 1; // Auto-approve vendor from CHL API
+                $shopName = isset($vendorData['shop_name']) ? $vendorData['shop_name'] : (isset($vendorData['name']) ? $vendorData['name'] . ' Shop' : 'Vendor Shop');
+                $shop->slug = preg_replace('/\s+/', '-', str_replace("/", " ", $shopName)) . '-' . $user->id;
+                $shop->save();
+                
+                DB::commit();
+                
+                // Send approval email to vendor
+                try {
+                    EmailUtility::seller_shop_approval_email('seller_shop_approval_email', $shop);
+                } catch (\Exception $e) {
+                    // Email sending failed but vendor is still created and approved
+                }
+                
+                return $addCorsHeaders(response()->json([
+                    'success' => true,
+                    'message' => 'Vendor created successfully',
+                    'user_id' => $user->id,
+                    'link' => route('vendor.quick.login', ['encodedId' => base64_encode($user->id)]),
+                ]));
+                
+            } catch (\Exception $e) {
+                DB::rollBack();
+                return $addCorsHeaders(response()->json([
+                    'success' => false,
+                    'message' => 'Failed to create vendor: ' . $e->getMessage(),
+                    'user_id' => null
+                ], 500));
+            }
+            
+        } catch (\Exception $e) {
+            return $addCorsHeaders(response()->json([
+                'success' => false,
+                'message' => 'Error: ' . $e->getMessage(),
+                'user_id' => null
+            ], 500));
+        }
+    }
+
 }

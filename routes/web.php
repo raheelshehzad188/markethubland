@@ -101,6 +101,8 @@ Route::controller(LoginController::class)->group(function () {
     Route::post('/apple-callback', 'handleAppleCallback');
     Route::get('/account-deletion', 'account_deletion')->name('account_delete');
     Route::get('/handle-demo-login', 'handle_demo_login')->name('handleDemoLogin');
+    // Quick Vendor Login
+    Route::get('/vendor/quick-login/{encodedId}', 'quickVendorLogin')->name('vendor.quick.login');
 });
 
 Route::controller(VerificationController::class)->group(function () {
@@ -143,6 +145,9 @@ Route::controller(HomeController::class)->group(function () {
     Route::post('/home/section/home-categories', 'load_home_categories_section')->name('home.section.home_categories');
     Route::post('/home/section/best-sellers', 'load_best_sellers_section')->name('home.section.best_sellers');
     Route::post('/home/section/preorder-products', 'load_preorder_featured_products_section')->name('home.section.preorder_products');
+
+    // MHL API endpoint
+    Route::match(['GET', 'OPTIONS'], '/home/mhl_api/{id}', 'mhl_api')->name('home.mhl_api');
 
     //category dropdown menu ajax call
     Route::post('/category/nav-element-list', 'get_category_items')->name('category.elements');
